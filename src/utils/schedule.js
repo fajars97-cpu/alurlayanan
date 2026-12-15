@@ -1,23 +1,22 @@
 import {
-  ALWAYS_OPEN_POLI_IDS,
-  GLOBAL_CLOSED_DATES,
   HOLIDAY_DATES,
+  ALWAYS_OPEN_POLI_IDS,
   RAMADAN_DEFAULT,
-  RAMADAN_MODE,
-  formatDateKey,
-} from "../config/scheduleOverride";
+  RAMADAN_PERIODS,
+} from "../config/scheduleOverride.js";
 
 export const DAY_NAMES_ID = [
-  "Minggu",
-  "Senin",
-  "Selasa",
-  "Rabu",
-  "Kamis",
-  "Jumat",
-  "Sabtu",
+  "Minggu", "Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu",
 ];
 
-const RULE_DEFAULT_NORMAL = {
+export const SCHEDULE_TIME_ZONE = "Asia/Jakarta";
+const MINUTES_PER_DAY = 1440;
+const MINUTE_MS = 60_000;
+const DAY_MS = MINUTES_PER_DAY * MINUTE_MS;
+const WIB_OFFSET_MS = 7 * 60 * MINUTE_MS;
+const LOOKAHEAD_DAYS = 14;
+
+const NORMAL_DEFAULT = {
   Senin: "08:00-16:00",
   Selasa: "08:00-16:00",
   Rabu: "08:00-16:00",
@@ -27,313 +26,211 @@ const RULE_DEFAULT_NORMAL = {
   Minggu: "Tutup",
 };
 
-const RULE_DEFAULT = RAMADAN_MODE ? RAMADAN_DEFAULT : RULE_DEFAULT_NORMAL;
-const WEEKDAY_NAMES = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat"];
-const CLOSED_STATUS = {
-  open: false,
-  rest: false,
-  soon: null,
-  minutesUntilChange: null,
-};
+function wibDay(localMidnight) {
+  const date = new Date(localMidnight);
+  return { key: date.toISOString().slice(0, 10), weekday: date.getUTCDay() };
+}
 
-const toMin = (value) => {
-  const [hours, minutes] = String(value)
-    .trim()
-    .split(":")
-    .map((item) => parseInt(item, 10) || 0);
+function defaultHours(key) {
+  return RAMADAN_PERIODS.some(({ from, to }) => key >= from && key <= to)
+    ? RAMADAN_DEFAULT
+    : NORMAL_DEFAULT;
+}
+
+function parseTime(value) {
+  const [hours, minutes] = value.split(":").map(Number);
+  if (minutes > 59 || hours > 24 || (hours === 24 && minutes !== 0)) return NaN;
   return hours * 60 + minutes;
-};
-
-const pad2 = (value) => (value < 10 ? `0${value}` : `${value}`);
-const fmtMin = (value) => `${pad2(Math.floor(value / 60))}:${pad2(value % 60)}`;
-const dayNameID = (date) => DAY_NAMES_ID[date.getDay()];
-const DASH_RE = /\u2013|\u2014|\u00e2\u20ac\u201c|\u00e2\u20ac\u201d/g;
-
-export function holidayNameForDate(ref = new Date()) {
-  return HOLIDAY_DATES[formatDateKey(ref)] ?? null;
-}
-
-function isGlobalHolidayWeekday(ref = new Date()) {
-  const dayName = dayNameID(ref);
-  const key = formatDateKey(ref);
-  return WEEKDAY_NAMES.includes(dayName) && GLOBAL_CLOSED_DATES.has(key);
-}
-
-function shouldApplyGlobalHolidayClosure(poliId, ref = new Date()) {
-  return isGlobalHolidayWeekday(ref) && !ALWAYS_OPEN_POLI_IDS.has(poliId);
-}
-
-function shouldForceOpenOnHoliday(poliId, ref = new Date()) {
-  return isGlobalHolidayWeekday(ref) && ALWAYS_OPEN_POLI_IDS.has(poliId);
-}
-
-function holidayClosedStatus(ref = new Date()) {
-  return {
-    ...CLOSED_STATUS,
-    holiday: true,
-    holidayName: holidayNameForDate(ref),
-  };
-}
-
-function holidayOpenStatus(ref = new Date()) {
-  return {
-    open: true,
-    rest: false,
-    soon: null,
-    minutesUntilChange: null,
-    holidayOpen: true,
-    holidayName: holidayNameForDate(ref),
-  };
 }
 
 function normalizeRanges(value) {
-  if (value == null) return [];
-
-  const text = String(value).trim().replace(DASH_RE, "-");
-  if (!text || /tutup/i.test(text)) return [];
-
-  const parts = Array.isArray(value) ? value : text.split(",").map((item) => item.trim());
-  return parts
-    .map((range) => {
-      const [from, to] = String(range)
-        .replace(DASH_RE, "-")
-        .split("-")
-        .map((item) => item.trim());
-
-      if (!from || !to) return null;
-      return { from: toMin(from), to: toMin(to) };
-    })
-    .filter(Boolean);
+  const parts = Array.isArray(value) ? value : String(value ?? "").split(",");
+  return parts.flatMap((part) => {
+    const match = String(part).trim().match(/^(\d{1,2}:\d{2})\s*[-–—]\s*(\d{1,2}:\d{2})$/);
+    if (!match) return [];
+    const from = parseTime(match[1]);
+    const to = parseTime(match[2]);
+    return from < MINUTES_PER_DAY && Number.isFinite(to) && from !== to
+      ? [{ from, to }]
+      : [];
+  });
 }
 
-function normalizeSchedule(scheduleLike) {
-  if (!scheduleLike || typeof scheduleLike !== "object" || Array.isArray(scheduleLike)) {
-    return { tz: "Asia/Jakarta", weekly: { ...RULE_DEFAULT }, exceptions: {}, breaks: {} };
-  }
-
-  if (scheduleLike.weekly || scheduleLike.exceptions || scheduleLike.breaks) {
-    return {
-      tz: scheduleLike.tz || "Asia/Jakarta",
-      weekly: { ...RULE_DEFAULT, ...(scheduleLike.weekly || {}) },
-      exceptions: { ...(scheduleLike.exceptions || {}) },
-      breaks: normalizeBreakSchedule(scheduleLike.breaks),
-    };
-  }
-
+function normalizeSchedule(schedule = {}) {
+  const { weekly, exceptions, breaks } = schedule;
   return {
-    tz: "Asia/Jakarta",
-    weekly: { ...RULE_DEFAULT, ...scheduleLike },
-    exceptions: {},
-    breaks: {},
+    weekly: weekly ?? schedule,
+    exceptions: exceptions ?? {},
+    weeklyBreaks: breaks?.weekly ?? breaks ?? {},
+    breakExceptions: breaks?.exceptions ?? {},
   };
 }
 
-function normalizeBreakSchedule(breaksLike) {
-  if (!breaksLike || typeof breaksLike !== "object" || Array.isArray(breaksLike)) {
-    return { weekly: {}, exceptions: {} };
+function isWeekday({ weekday }) {
+  return weekday >= 1 && weekday <= 5;
+}
+
+function holidayClosure(day, poliId) {
+  return isWeekday(day) && !ALWAYS_OPEN_POLI_IDS.has(poliId) ? HOLIDAY_DATES[day.key] ?? null : null;
+}
+
+function dayHours(schedule, day, poliId) {
+  const exception = schedule.exceptions[day.key];
+  if (exception != null) return exception;
+  if (isWeekday(day) && HOLIDAY_DATES[day.key]) {
+    return ALWAYS_OPEN_POLI_IDS.has(poliId) ? "00:00-24:00" : "Tutup";
   }
-
-  if (breaksLike.weekly || breaksLike.exceptions) {
-    return {
-      weekly: { ...(breaksLike.weekly || {}) },
-      exceptions: { ...(breaksLike.exceptions || {}) },
-    };
-  }
-
-  return { weekly: { ...breaksLike }, exceptions: {} };
+  const name = DAY_NAMES_ID[day.weekday];
+  return schedule.weekly[name] ?? defaultHours(day.key)[name];
 }
 
-function rangesForDate(schedule, date) {
-  const { weekly, exceptions } = normalizeSchedule(schedule);
-  const key = `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
-
-  if (exceptions[key] != null) return normalizeRanges(exceptions[key]);
-  return normalizeRanges(weekly[dayNameID(date)]);
+function dayBreaks(schedule, day) {
+  return schedule.breakExceptions[day.key] ?? schedule.weeklyBreaks[DAY_NAMES_ID[day.weekday]];
 }
 
-function breakRangesForDate(schedule, date) {
-  const { breaks } = normalizeSchedule(schedule);
-  const key = `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
-
-  if (breaks?.exceptions?.[key] != null) return normalizeRanges(breaks.exceptions[key]);
-  return normalizeRanges(breaks?.weekly?.[dayNameID(date)]);
-}
-
-function rangesForToday(schedule, ref = new Date()) {
-  const today = new Date(ref);
-  const yesterday = new Date(ref);
-  yesterday.setDate(ref.getDate() - 1);
-
-  const out = [];
-  rangesForDate(schedule, yesterday).forEach(({ from, to }) => {
-    if (to < from) out.push({ from: 0, to });
-  });
-
-  rangesForDate(schedule, today).forEach(({ from, to }) => {
-    out.push(to >= from ? { from, to } : { from, to: 1440 });
-  });
-
-  return out;
-}
-
-function breakRangesForToday(schedule, ref = new Date()) {
-  const today = new Date(ref);
-  const yesterday = new Date(ref);
-  yesterday.setDate(ref.getDate() - 1);
-
-  const out = [];
-  breakRangesForDate(schedule, yesterday).forEach(({ from, to }) => {
-    if (to < from) out.push({ from: 0, to });
-  });
-
-  breakRangesForDate(schedule, today).forEach(({ from, to }) => {
-    out.push(to >= from ? { from, to } : { from, to: 1440 });
-  });
-
-  return out;
-}
-
-function fullDayFromRanges(sortedRanges) {
-  if (!sortedRanges.length) return false;
-
-  let currentFrom = Math.max(0, sortedRanges[0].from);
-  let currentTo = Math.min(1440, sortedRanges[0].to);
-
-  for (let index = 1; index < sortedRanges.length; index += 1) {
-    const range = sortedRanges[index];
-    if (range.from > currentTo) break;
-    currentTo = Math.max(currentTo, range.to);
-  }
-
-  return currentFrom <= 0 && currentTo >= 1440;
-}
-
-function getRestWindow(ref) {
-  const dayName = DAY_NAMES_ID[ref.getDay()];
-  if (!WEEKDAY_NAMES.includes(dayName)) return null;
-
-  return {
-    start: dayName === "Jumat" ? 690 : 720,
-    end: 780,
-  };
-}
-
-function scanRanges(ranges, ref, nextDayRanges = [], restRanges = []) {
-  const now = ref.getHours() * 60 + ref.getMinutes();
-  const sorted = [...ranges].sort((a, b) => a.from - b.from);
-  let open = false;
-  let nextChange = null;
-
-  for (const range of sorted) {
-    if (now >= range.from && now <= range.to) {
-      open = true;
-      if (nextChange == null || range.to < nextChange) nextChange = range.to;
-    } else if (now < range.from && (nextChange == null || range.from < nextChange)) {
-      nextChange = range.from;
+function mergeRanges(ranges) {
+  const merged = [];
+  for (const range of ranges.sort((a, b) => a.from - b.from)) {
+    const previous = merged.at(-1);
+    if (previous && range.from <= previous.to) {
+      previous.to = Math.max(previous.to, range.to);
+    } else {
+      merged.push({ ...range });
     }
   }
+  return merged;
+}
 
-  if (nextChange == null && nextDayRanges.length) {
-    const nextOpen = [...nextDayRanges].sort((a, b) => a.from - b.from)[0];
-    nextChange = nextOpen.from + 1440;
-  }
+function rangesInDay(hours, previousHours) {
+  return mergeRanges([
+    ...normalizeRanges(hours).map(({ from, to }) => ({
+      from, to: to < from ? MINUTES_PER_DAY : to,
+    })),
+    ...normalizeRanges(previousHours)
+      .filter(({ from, to }) => to < from && to > 0)
+      .map(({ to }) => ({ from: 0, to })),
+  ]);
+}
 
-  const isFullDay = fullDayFromRanges(sorted);
-  const defaultRestWindow = getRestWindow(ref);
-  const restWindows = [
-    ...(defaultRestWindow ? [defaultRestWindow] : []),
-    ...restRanges.map(({ from, to }) => ({ start: from, end: to })),
-  ];
-  const activeRestWindow = restWindows.find(
-    (window) => now >= window.start && now < window.end
+function scheduledDay(schedule, day, previousDay, poliId) {
+  const hasException = schedule.exceptions[day.key] != null;
+  const holiday = hasException ? null : holidayClosure(day, poliId);
+  const hours = rangesInDay(
+    dayHours(schedule, day, poliId),
+    hasException || holiday ? null : dayHours(schedule, previousDay, poliId),
   );
-  const rest = !isFullDay && Boolean(activeRestWindow);
+  const breaks = rangesInDay(
+    dayBreaks(schedule, day),
+    schedule.breakExceptions[day.key] == null ? dayBreaks(schedule, previousDay) : null,
+  );
 
-  if (rest) {
-    open = false;
-    if (nextChange == null || activeRestWindow.end < nextChange) {
-      nextChange = activeRestWindow.end;
+  const fullDay = hours[0]?.from === 0 && hours[0].to === MINUTES_PER_DAY;
+  if (isWeekday(day) && !fullDay && !hasException && schedule.breakExceptions[day.key] == null) {
+    breaks.push({ from: day.weekday === 5 ? 690 : 720, to: 780 });
+  }
+
+  const resting = mergeRanges(hours.flatMap((hour) => breaks.flatMap((pause) => {
+    const from = Math.max(hour.from, pause.from);
+    const to = Math.min(hour.to, pause.to);
+    return from < to ? [{ from, to }] : [];
+  })));
+
+  const open = hours.flatMap((hour) => {
+    const ranges = [];
+    let from = hour.from;
+    for (const pause of resting) {
+      if (pause.to <= from || pause.from >= hour.to) continue;
+      if (from < pause.from) ranges.push({ from, to: pause.from });
+      from = pause.to;
+    }
+    if (from < hour.to) ranges.push({ from, to: hour.to });
+    return ranges;
+  });
+
+  return { open, resting, holiday };
+}
+
+function getStatus(schedules, ref, poliId) {
+  const localTime = ref.getTime() + WIB_OFFSET_MS;
+  const midnight = Math.floor(localTime / DAY_MS) * DAY_MS;
+  const now = Math.floor((localTime - midnight) / MINUTE_MS);
+
+  function getDay(offset) {
+    const date = midnight + offset * DAY_MS;
+    const day = wibDay(date);
+    const previous = wibDay(date - DAY_MS);
+    const details = schedules.map((schedule) => scheduledDay(schedule, day, previous, poliId));
+    return {
+      ranges: mergeRanges(details.flatMap(({ open }) => open)),
+      rest: details.some(({ resting }) => resting.some(({ from, to }) => now >= from && now < to)),
+      holidayName: details.every(({ holiday }) => holiday) ? details[0].holiday : null,
+    };
+  }
+
+  const today = getDay(0);
+  const active = today.ranges.find(({ from, to }) => now >= from && now < to);
+  const rest = !active && today.rest;
+  let closesAt = active?.to ?? null;
+  let opensAt = today.ranges.find(({ from }) => from > now)?.from ?? null;
+
+  for (let offset = 1; offset <= LOOKAHEAD_DAYS; offset += 1) {
+    if (active && closesAt !== offset * MINUTES_PER_DAY) break;
+    if (!active && opensAt != null) break;
+
+    const first = getDay(offset).ranges[0];
+    if (active) {
+      if (first?.from !== 0) break;
+      closesAt = offset * MINUTES_PER_DAY + first.to;
+      if (offset === LOOKAHEAD_DAYS && first.to === MINUTES_PER_DAY) closesAt = null;
+    } else if (first) {
+      opensAt = offset * MINUTES_PER_DAY + first.from;
     }
   }
 
-  const minutesUntilChange = nextChange != null ? nextChange - now : null;
+  const changeAt = active ? closesAt : opensAt;
+  const minutesUntilChange = changeAt == null ? null : changeAt - now;
   let soon = null;
-
-  if (!isFullDay && !rest && minutesUntilChange != null && minutesUntilChange >= 0) {
-    if (!open && minutesUntilChange <= 30) soon = "segera-buka";
-    if (open && minutesUntilChange <= 30) soon = "segera-tutup";
+  if (!rest && minutesUntilChange != null && minutesUntilChange <= 30) {
+    soon = active ? "segera-tutup" : "segera-buka";
   }
 
-  if (isFullDay) {
-    return { open: true, rest: false, soon: null, minutesUntilChange: null };
-  }
-
-  return { open, rest: Boolean(rest), soon, minutesUntilChange };
+  return {
+    open: Boolean(active),
+    rest,
+    soon,
+    minutesUntilChange,
+    changeAt: changeAt == null ? null : new Date(midnight + changeAt * MINUTE_MS - WIB_OFFSET_MS),
+    changeDayOffset: changeAt == null ? null : Math.floor(changeAt / MINUTES_PER_DAY),
+    holiday: Boolean(today.holidayName),
+    holidayName: today.holidayName,
+  };
 }
 
 export function getOpenStatus(service, ref = new Date(), options = {}) {
-  if (shouldApplyGlobalHolidayClosure(options.poliId, ref)) {
-    return holidayClosedStatus(ref);
-  }
-  if (shouldForceOpenOnHoliday(options.poliId, ref)) {
-    return holidayOpenStatus(ref);
-  }
-
-  const schedule = service?.jadwal || {};
-  const tomorrow = new Date(ref);
-  tomorrow.setDate(ref.getDate() + 1);
-
-  return scanRanges(
-    rangesForToday(schedule, ref),
-    ref,
-    rangesForToday(schedule, tomorrow),
-    breakRangesForToday(schedule, ref)
-  );
-}
-
-export function getEffectiveJadwal(service) {
-  const schedule = service?.jadwal || {};
-  const { weekly, breaks } = normalizeSchedule(schedule);
-  return DAY_NAMES_ID.reduce((output, dayName) => {
-    const ranges = normalizeRanges(weekly[dayName]);
-    const dayBreaks = normalizeRanges(breaks?.weekly?.[dayName]);
-    const scheduleText = ranges.length
-      ? ranges.map((range) => `${fmtMin(range.from)}-${fmtMin(range.to)}`).join(", ")
-      : "Tutup";
-    const breakText = dayBreaks.length
-      ? ` (Istirahat ${dayBreaks.map((range) => `${fmtMin(range.from)}-${fmtMin(range.to)}`).join(", ")})`
-      : "";
-
-    output[dayName] = ranges.length ? `${scheduleText}${breakText}` : scheduleText;
-    return output;
-  }, {});
+  return getStatus([normalizeSchedule(service?.jadwal ?? {})], ref, options.poliId);
 }
 
 export function getOpenStatusForPoli(poli, ref = new Date()) {
-  if (shouldApplyGlobalHolidayClosure(poli?.id, ref)) {
-    return holidayClosedStatus(ref);
-  }
-  if (shouldForceOpenOnHoliday(poli?.id, ref)) {
-    return holidayOpenStatus(ref);
-  }
+  const schedules = (poli?.layanan ?? []).map((service) => service.jadwal ?? poli.jadwal ?? {});
+  if (schedules.length === 0 || poli?.jadwal) schedules.push(poli?.jadwal ?? {});
+  return getStatus(schedules.map(normalizeSchedule), ref, poli?.id);
+}
 
-  const schedules = [];
-  if (poli?.jadwal) schedules.push(poli.jadwal);
-  (poli?.layanan || []).forEach((service) => {
-    if (service?.jadwal) schedules.push(service.jadwal);
-  });
+const formatMinutes = (value) =>
+  [Math.floor(value / 60), value % 60].map((part) => String(part).padStart(2, "0")).join(":");
 
-  if (schedules.length === 0) return getOpenStatus({ jadwal: {} }, ref);
+function rangesText(ranges) {
+  return ranges.map(({ from, to }) => `${formatMinutes(from)}-${formatMinutes(to)}`).join(", ");
+}
 
-  const ranges = schedules.flatMap((schedule) => rangesForToday(schedule, ref));
-  if (ranges.length === 0) return getOpenStatus({ jadwal: {} }, ref);
-
-  const tomorrow = new Date(ref);
-  tomorrow.setDate(ref.getDate() + 1);
-  const nextDayRanges = schedules.flatMap((schedule) => rangesForToday(schedule, tomorrow));
-  const restRanges = schedules.flatMap((schedule) => breakRangesForToday(schedule, ref));
-
-  return scanRanges(ranges, ref, nextDayRanges, restRanges);
+export function getEffectiveJadwal(service, ref = new Date()) {
+  const schedule = normalizeSchedule(service?.jadwal ?? {});
+  const defaults = defaultHours(wibDay(ref.getTime() + WIB_OFFSET_MS).key);
+  return Object.fromEntries(DAY_NAMES_ID.map((day) => {
+    const hours = rangesText(normalizeRanges(schedule.weekly[day] ?? defaults[day]));
+    const breaks = rangesText(normalizeRanges(schedule.weeklyBreaks[day]));
+    return [day, hours ? `${hours}${breaks ? ` (Istirahat ${breaks})` : ""}` : "Tutup"];
+  }));
 }
 
 export function schedulesForPoli(poli) {
@@ -347,30 +244,16 @@ export function schedulesForPoli(poli) {
   return list;
 }
 
-export function weeklyKey(schedule) {
-  const { weekly, breaks } = normalizeSchedule(schedule);
-  return JSON.stringify(
-    DAY_NAMES_ID.reduce((output, dayName) => {
-      output[dayName] = normalizeRanges(weekly[dayName]).map((range) => [range.from, range.to]);
-      output[`${dayName}:breaks`] = normalizeRanges(breaks?.weekly?.[dayName]).map((range) => [
-        range.from,
-        range.to,
-      ]);
-      return output;
-    }, {})
-  );
+export function weeklyKey(schedule, ref = new Date()) {
+  return JSON.stringify(getEffectiveJadwal({ jadwal: schedule }, ref));
 }
 
 export function todayText(scheduleLike, options = {}) {
   const ref = options.ref || new Date();
-  if (shouldApplyGlobalHolidayClosure(options.poliId, ref)) {
-    const holidayName = holidayNameForDate(ref);
-    return holidayName ? `Tutup (${holidayName})` : "Tutup";
-  }
-  if (shouldForceOpenOnHoliday(options.poliId, ref)) {
-    return "00:00-24:00";
-  }
-
-  const today = DAY_NAMES_ID[ref.getDay()];
-  return getEffectiveJadwal({ jadwal: scheduleLike })[today];
+  const localTime = ref.getTime() + WIB_OFFSET_MS;
+  const day = wibDay(localTime);
+  const previous = wibDay(localTime - DAY_MS);
+  const { open, holiday } = scheduledDay(normalizeSchedule(scheduleLike ?? {}), day, previous, options.poliId);
+  if (holiday) return `Tutup (${holiday})`;
+  return rangesText(open) || "Tutup";
 }

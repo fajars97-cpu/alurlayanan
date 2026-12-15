@@ -1,5 +1,6 @@
 // src/App.jsx
-import React, { useMemo, useState, useEffect, useRef } from "react";
+import React, { useMemo, useState, useEffect, useLayoutEffect, useRef, useContext, createContext } from "react";
+import { Link, useHref, useLocation, useNavigate } from "react-router-dom";
 import { trackEvent, trackTiming, gaEvent } from "./ga.js";
 import { motion, AnimatePresence } from "framer-motion";
 import SurveyPopup from "./components/SurveyPopup.jsx";
@@ -7,6 +8,7 @@ import ThemeToggle from "./components/ThemeToggle.jsx";
 import { mapEmbedSrc, reviewLink } from "./utils/facilityMaps";
 import {
   DAY_NAMES_ID,
+  SCHEDULE_TIME_ZONE,
   getEffectiveJadwal,
   getOpenStatus,
   getOpenStatusForPoli,
@@ -16,6 +18,7 @@ import {
 } from "./utils/schedule";
 
 const MotionDiv = motion.div;
+const ScheduleClock = createContext(null);
 
 // Scroll ke bagian atas halaman (handle fallback kalau browser tidak support smooth)
 const scrollToTopSmooth = () => {
@@ -252,38 +255,101 @@ const StatusPill = ({ open, rest, soon }) => {
   );
 };
 
-function formatClockFromMinutes(minutesFromNow) {
-  if (minutesFromNow == null || !Number.isFinite(minutesFromNow)) return null;
+const scheduleTimeFormat = new Intl.DateTimeFormat("id-ID", {
+  timeZone: SCHEDULE_TIME_ZONE,
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
+const scheduleDateFormat = new Intl.DateTimeFormat("id-ID", {
+  timeZone: SCHEDULE_TIME_ZONE,
+  weekday: "long",
+  day: "numeric",
+  month: "short",
+});
 
-  const target = new Date();
-  target.setMinutes(target.getMinutes() + minutesFromNow);
-  return target.toLocaleTimeString("id-ID", {
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  });
+function describeServiceStatus(status) {
+  let when = "";
+  if (status.changeAt) {
+    const date = status.changeDayOffset === 0 ? ""
+      : status.changeDayOffset === 1 ? "besok pukul "
+      : `${scheduleDateFormat.format(status.changeAt)} pukul `;
+    when = `${date}${scheduleTimeFormat.format(status.changeAt)} WIB`;
+  }
+
+  if (status.open) return when ? `Buka sampai ${when}` : "Buka 24 jam";
+  if (status.rest) return when ? `Istirahat, buka lagi ${when}` : "Sedang istirahat";
+  if (when) return `Buka berikutnya ${when}`;
+  return "Tutup hari ini";
 }
 
-function describeServiceStatus(status, fallbackSchedule = null) {
-  if (status?.holiday) {
-    return status.holidayName ? `Tutup (${status.holidayName})` : "Tutup hari libur";
+const DEFAULT_FACILITY = "pkm-jagakarsa";
+const EMPTY_SERVICES = [];
+
+function servicePath(facilityId, poliId, serviceIndex) {
+  const params = new URLSearchParams();
+  if (facilityId !== DEFAULT_FACILITY || poliId) params.set("fasilitas", facilityId);
+  if (poliId) params.set("poli", poliId);
+  if (poliId && serviceIndex != null) params.set("layanan", serviceIndex);
+  return params.size ? `/?${params}` : "/";
+}
+
+function VisitSummary({ poli, facilityId, facilityName, status, today, registration, children }) {
+  const poliHref = useHref(servicePath(facilityId, poli.id));
+  const shareUrl = new URL(poliHref, window.location.href).href;
+  const shareText = `${poli.nama} · ${facilityName}\n${shareUrl}`;
+  const location = poli.lokasi || (poli.klaster !== "-" ? poli.klaster : null);
+  return (
+    <section aria-label="Informasi kunjungan" className="space-y-3 rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-white/10 dark:bg-white/5 dark:shadow-none">
+      <div className="flex flex-wrap items-center gap-2">
+        <StatusPill open={status.open} rest={status.rest} soon={status.soon} />
+        <p className="text-sm font-semibold text-slate-950 dark:text-white">
+          {describeServiceStatus(status)}
+        </p>
+      </div>
+      <dl className="grid gap-3 text-sm sm:grid-cols-2">
+        <div>
+          <dt className="text-slate-500 dark:text-white/60">Lokasi</dt>
+          <dd className="font-medium">{location ? `${location} · ${facilityName}` : facilityName}</dd>
+        </div>
+        <div>
+          <dt className="text-slate-500 dark:text-white/60">Jadwal hari ini (WIB)</dt>
+          <dd className="font-medium">{today}</dd>
+        </div>
+        {registration && (
+          <div className="sm:col-span-2">
+            <dt className="text-slate-500 dark:text-white/60">Pendaftaran</dt>
+            <dd className="font-medium">{registration}</dd>
+          </div>
+        )}
+        {children}
+      </dl>
+      <a
+        href={`https://wa.me/?text=${encodeURIComponent(shareText)}`}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="inline-flex min-h-11 w-full items-center justify-center rounded-lg border border-emerald-200 px-3 py-2 text-sm font-semibold text-emerald-800 hover:bg-emerald-50 sm:w-auto dark:border-emerald-400/30 dark:text-emerald-300 dark:hover:bg-emerald-400/10"
+      >
+        Bagikan poli via WhatsApp
+      </a>
+    </section>
+  );
+}
+
+function getPoliTodayText(poli, ref) {
+  const items = poli.layanan ?? [];
+  const schedules = items.length ? items.map((item) => item.jadwal ?? poli.jadwal) : [poli.jadwal];
+  if (items.length && poli.jadwal) schedules.push(poli.jadwal);
+  const today = new Set(schedules.map((jadwal) => todayText(jadwal, { poliId: poli.id, ref })));
+  if (today.size === 1) return today.values().next().value;
+  return "Berbeda menurut jenis layanan";
+}
+
+function getRegistrationStep(steps) {
+  for (const step of steps) {
+    if (/pendaftaran|daftar|antrian loket/i.test(step.name)) return step;
   }
-
-  const time = formatClockFromMinutes(status?.minutesUntilChange);
-  const nextDay = (status?.minutesUntilChange ?? 0) >= 24 * 60;
-  const dayPrefix = nextDay ? "besok " : "";
-
-  if (status?.rest) {
-    return time ? `Istirahat, buka lagi ${dayPrefix}${time}` : "Sedang istirahat";
-  }
-
-  if (status?.open) {
-    if (status?.minutesUntilChange == null) return "Buka 24 jam";
-    return time ? `Buka sampai ${dayPrefix}${time}` : "Sedang buka";
-  }
-
-  if (time) return `Tutup, buka ${dayPrefix}${time}`;
-  return fallbackSchedule ? `Tutup hari ini (${fallbackSchedule})` : "Tutup hari ini";
+  return null;
 }
 
 const QUICK_ACCESS_DEFS = [
@@ -317,8 +383,8 @@ const STATUS_FILTERS = {
   closed: "Tutup",
 };
 
-function getPoliStatusKey(service) {
-  const status = getOpenStatusForPoli(service);
+function getPoliStatusKey(service, now) {
+  const status = getOpenStatusForPoli(service, now);
   if (status.open) return "open";
   if (status.rest) return "rest";
   return "closed";
@@ -356,10 +422,11 @@ function ServicesOverview({
   statusFilter,
   onStatusFilterChange,
 }) {
+  const now = useContext(ScheduleClock);
   const summary = useMemo(() => {
     return services.reduce(
       (acc, service) => {
-        const statusKey = getPoliStatusKey(service);
+        const statusKey = getPoliStatusKey(service, now);
         if (statusKey === "open") acc.open += 1;
         else if (statusKey === "rest") acc.rest += 1;
         else acc.closed += 1;
@@ -367,7 +434,7 @@ function ServicesOverview({
       },
       { open: 0, rest: 0, closed: 0 }
     );
-  }, [services]);
+  }, [services, now]);
 
   const hasSearch = Boolean(searchQuery?.trim());
   const activeLabel = STATUS_FILTERS[statusFilter] ?? STATUS_FILTERS.all;
@@ -428,6 +495,7 @@ function ServicesOverview({
 }
 
 function QuickAccessBar({ services, onPick }) {
+  const now = useContext(ScheduleClock);
   const quickServices = useMemo(() => findQuickAccessServices(services), [services]);
   if (!quickServices.length) return null;
 
@@ -440,7 +508,7 @@ function QuickAccessBar({ services, onPick }) {
       </div>
       <div className="mt-2 flex max-w-full snap-x gap-2 overflow-x-auto overscroll-x-contain pb-2 [-webkit-overflow-scrolling:touch]">
         {quickServices.map(({ id, label, service }) => {
-          const status = getOpenStatusForPoli(service);
+          const status = getOpenStatusForPoli(service, now);
           return (
             <button
               key={id}
@@ -522,6 +590,7 @@ function Sidebar({
   highlightIds = [],
   onSearchSubmit,
 }) {
+  const now = useContext(ScheduleClock);
   const [expandedId, setExpandedId] = useState(null);
   const toggle = (s) => {
     onPick(s);
@@ -638,12 +707,12 @@ function Sidebar({
           const active = expandedId === s.id;
           const hl = highlightIds.includes(s.id);
           // gunakan status poli untuk label (memunculkan Istirahat/Segera *)
-          const { open: openPill, rest, soon } = getOpenStatusForPoli(s);
+          const { open: openPill, rest, soon } = getOpenStatusForPoli(s, now);
 
           const schedList = schedulesForPoli(s);
           const groups = new Map();
           schedList.forEach(({ label, jadwal }) => {
-            const k = weeklyKey(jadwal);
+            const k = weeklyKey(jadwal, now);
             if (!groups.has(k)) groups.set(k, []);
             groups.get(k).push({ label, jadwal });
           });
@@ -676,7 +745,10 @@ function Sidebar({
 
               {active && (
                 <div className="mx-2 mb-2 rounded-lg border border-slate-200 bg-white/80 p-3 text-sm dark:border-white/10 dark:bg-white/5">
-                  <div className="mb-2 text-xs font-semibold uppercase text-slate-500 dark:text-white/45">Jadwal</div>
+                  <p className="mb-3 text-slate-800 dark:text-white/80">
+                    <span className="font-semibold">Hari ini (WIB)</span> {getPoliTodayText(s, now)}
+                  </p>
+                  <div className="mb-2 text-xs font-semibold uppercase text-slate-500 dark:text-white/45">Jadwal mingguan (WIB)</div>
 
                   {/* 1) Tidak ada jadwal khusus sama sekali → tampilkan default */}
                   {uniqueSchedules.length === 0 && (
@@ -684,7 +756,7 @@ function Sidebar({
                       {DAY_NAMES_ID.map((d) => (
                         <React.Fragment key={d}>
                           <span className="text-slate-500 dark:text-white/50">{d}</span>
-                          <span>{getEffectiveJadwal({})[d]}</span>
+                          <span>{getEffectiveJadwal({}, now)[d]}</span>
                         </React.Fragment>
                       ))}
                     </div>
@@ -697,7 +769,7 @@ function Sidebar({
                         <React.Fragment key={d}>
                           <span className="text-slate-500 dark:text-white/50">{d}</span>
                           <span>
-                            {getEffectiveJadwal({ jadwal: uniqueSchedules[0][0].jadwal })[d]}
+                            {getEffectiveJadwal({ jadwal: uniqueSchedules[0][0].jadwal }, now)[d]}
                           </span>
                         </React.Fragment>
                       ))}
@@ -710,7 +782,7 @@ function Sidebar({
                       {DAY_NAMES_ID.map((d) => (
                         <React.Fragment key={d}>
                           <span className="text-slate-500 dark:text-white/50">{d}</span>
-                          <span>{getEffectiveJadwal({ jadwal: singleServiceSchedule })[d]}</span>
+                          <span>{getEffectiveJadwal({ jadwal: singleServiceSchedule }, now)[d]}</span>
                         </React.Fragment>
                       ))}
                     </div>
@@ -744,13 +816,10 @@ function Sidebar({
 /* ===================== Cards ===================== */
 function ServiceCard({ s, onPick }) {
   const name = s.nama || "";
-  const status = getOpenStatusForPoli(s);
-  const todaySchedule = status.holiday
-    ? todayText({}, { poliId: s.id })
-    : s.jadwal
-      ? todayText(s.jadwal, { poliId: s.id })
-      : "Cek jadwal tiap layanan";
-  const statusDetail = describeServiceStatus(status, todaySchedule);
+  const now = useContext(ScheduleClock);
+  const status = getOpenStatusForPoli(s, now);
+  const todaySchedule = getPoliTodayText(s, now);
+  const statusDetail = describeServiceStatus(status);
   // anggap nama panjang kalau lebih dari 18 karakter
   const isLongName = name.length > 18;
   const nameClass = isLongName
@@ -813,27 +882,24 @@ function ServiceCard({ s, onPick }) {
 }
 
 /* SubServiceCard */
-function SubServiceCard({ item, onPick, parentJadwal, poliId, facilityId, facilityName }) {
+function SubServiceCard({ item, onPick, parentJadwal, poliId }) {
   const bpjsText = item.bpjs ? "BPJS: Tercakup" : "BPJS: Tidak Tercakup";
   const bpjsClass = item.bpjs ? "text-emerald-700 dark:text-emerald-400" : "text-rose-700 dark:text-rose-400";
   const tarifText = `Tarif Umum: ${formatTarifID(item.tarif)}`;
 
+  const now = useContext(ScheduleClock);
   const jadwalLayanan = item.jadwal || null;
   const serviceStatus = getOpenStatus(
     { jadwal: jadwalLayanan || parentJadwal },
-    new Date(),
+    now,
     { poliId }
   );
   const { open, rest, soon } = serviceStatus;
-  const today = jadwalLayanan
-    ? todayText(jadwalLayanan, { poliId })
-    : serviceStatus.holiday
-      ? todayText({}, { poliId })
-      : null;
-  const statusDetail = describeServiceStatus(serviceStatus, today || "jadwal default poli");
+  const today = todayText(jadwalLayanan || parentJadwal, { poliId, ref: now });
+  const statusDetail = describeServiceStatus(serviceStatus);
   const renderCompactSchedule = (jadwal) => {
     if (!jadwal?.weekly && !Object.keys(jadwal || {}).length) return null;
-    const eff = getEffectiveJadwal({ jadwal });
+    const eff = getEffectiveJadwal({ jadwal }, now);
     const openDays = Object.entries(eff).filter(([, jam]) => jam && !/tutup/i.test(jam));
     if (!openDays.length) return null;
     return (
@@ -851,17 +917,7 @@ function SubServiceCard({ item, onPick, parentJadwal, poliId, facilityId, facili
 
   return (
     <button
-      onClick={() => {
-        // Hit layanan saat MASUK ke detail
-        trackEvent("Navigation", "select_service", `${poliId}#${item?.nama || ""}`);
-        gaEvent("select_service", {
-          poli_id: poliId,
-          service_name: item?.nama,
-          facility_id: facilityId,
-          facility_name: facilityName,
-        });
-        onPick(item);
-      }}
+      onClick={onPick}
       className="relative w-full text-left rounded-lg border
       border-slate-200 dark:border-white/10
       bg-white dark:bg-white/5
@@ -904,18 +960,14 @@ function SubServiceCard({ item, onPick, parentJadwal, poliId, facilityId, facili
 
         {/* ===== Jadwal ringkas dipindah ke BAWAH ikon (full-width) ===== */}
         <div className="mt-2 text-[12px] sm:text-[13px] leading-snug">
-          {jadwalLayanan ? (
-            <>
-              <div className="text-slate-700 dark:text-white/70">
-                <span className="text-slate-600 dark:text-white/50">Hari Ini:</span> {today}
-              </div>
-              <div className="text-slate-700 dark:text-white/70">
-                <div className="font-semibold mt-1 text-slate-600 dark:text-white/50">Jadwal Buka</div>
-                {renderCompactSchedule(jadwalLayanan)}
-              </div>
-            </>
-          ) : (
-            <div className="italic text-slate-600 dark:text-white/60">Ikuti jadwal default poli</div>
+          <div className="text-slate-700 dark:text-white/70">
+            <span className="text-slate-600 dark:text-white/50">Hari ini (WIB)</span> {today}
+          </div>
+          {jadwalLayanan && (
+            <div className="text-slate-700 dark:text-white/70">
+              <div className="font-semibold mt-1 text-slate-600 dark:text-white/50">Jadwal mingguan (WIB)</div>
+              {renderCompactSchedule(jadwalLayanan)}
+            </div>
           )}
         </div>
 
@@ -1101,151 +1153,24 @@ function shouldShowCompleteUrineEducation(selected, sub) {
 /* ===================== Right Panel ===================== */
 function RightPanel({
   selected,
-  setSelected,
+  sub,
+  onBack,
+  registrationPoli,
   filtered,
   overviewServices,
   subMatches,
   onPickSub,
-  jump,
-  setJump,
   searchQuery,
   statusFilter,
   setStatusFilter,
   scrollReq,
+  setScrollReq,
   onPickPoli,
   facilityId,
   facilityName,
 }) {
-  const [sub, setSub] = useState(null);
+  const now = useContext(ScheduleClock);
   const [catOpen, setCatOpen] = useState("anak"); // panel kategori yang dibuka (anak/dewasa/lainnya/null)
-
-  // Jika user memilih salah satu layanan (sub), auto scroll ke atas
-  useEffect(() => {
-    if (sub) {
-      scrollToTopSmooth();
-    }
-  }, [sub]);
-
-  // === Trap tombol Back (satu-trap deterministik) ===
-const EXIT_WINDOW_MS = 2000;
-const [showBackHint, setShowBackHint] = useState(false);
-
-const backStateRef = useRef({
-  seeded: false,
-  lock: false,
-  exitArmedAt: 0,
-  listenersAttached: false,
-});
-
-const seedEntryAndTrap = () => {
-  if (typeof window === "undefined") return;
-  const S = backStateRef.current;
-  try {
-    // Tandai entry (gantikan current) lalu pasang satu TRAP
-    if (!history.state || !history.state.__ENTRY) {
-      history.replaceState({ __ENTRY: true }, "");
-    }
-    history.pushState({ __TRAP: true, t: Date.now() }, "");
-    S.seeded = true;
-  } catch { /* noop */ }
-};
-
-useEffect(() => {
-  if (typeof window === "undefined") return;
-
-  const S = backStateRef.current;
-
-  const reTrapSync = () => {
-    if (typeof window === "undefined") return;
-    try {
-      // Pasang lagi 1 TRAP sinkron di awal handler agar back cepat tetap tertahan
-      history.pushState({ __TRAP: true, t: Date.now() }, "");
-    } catch { /* noop */ }
-  };
-
-  const handleBack = () => {
-    if (S.lock) return;
-    S.lock = true;
-
-    // Kunci: pasang lagi TRAP sinkron di awal
-    reTrapSync();
-
-    const level = sub ? 2 : selected ? 1 : 0;
-
-    // 1) SUBSERVICE → kembali ke POLI
-    if (level === 2) {
-      try { if (typeof stopFlowAudio === "function") stopFlowAudio(); } catch { /* noop */ }
-      setSub(null);
-      S.lock = false;
-      return;
-    }
-    // 2) POLI → kembali ke BERANDA
-    if (level === 1) {
-      try { if (typeof stopFlowAudio === "function") stopFlowAudio(); } catch { /* noop */ }
-      setSelected(null);
-      S.lock = false;
-      return;
-    }
-    // 3) BERANDA → double-back untuk keluar
-    const now = Date.now();
-    if (now - S.exitArmedAt <= EXIT_WINDOW_MS) {
-      // Lepas listener supaya lompatan keluar tidak di-intercept lagi
-      if (S.listenersAttached) {
-        window.removeEventListener("popstate", onPop);
-        window.removeEventListener("hashchange", onHash);
-        window.removeEventListener("pageshow", onPageShow);
-        document.removeEventListener("visibilitychange", onVis);
-        S.listenersAttached = false;
-      }
-      // Loncat melewati TRAP & ENTRY → benar-benar keluar dari situs
-      try { history.go(-2); } catch { try { history.back(); } catch { /* noop */ } }
-      S.lock = false;
-      return;
-    }
-
-    // Tap pertama di beranda → tampilkan toast + arm exit
-    S.exitArmedAt = now;
-    setShowBackHint(true);
-    setTimeout(() => setShowBackHint(false), 1800);
-    S.lock = false;
-  };
-
-  const onPop = () => handleBack();
-  const onHash = () => handleBack();
-
-  const onPageShow = () => {
-    // Termasuk navigasi back-forward cache (bfcache)
-    // Setiap halaman jadi aktif → seed ulang ENTRY+TRAP
-    seedEntryAndTrap();
-  };
-
-  const onVis = () => {
-    if (document.hidden) return;
-    // Saat kembali fokus → pastikan ada ENTRY+TRAP
-    seedEntryAndTrap();
-  };
-
-  // Seed saat mount pertama
-  seedEntryAndTrap();
-
-  // Pasang listener sekali saja
-  if (!S.listenersAttached) {
-    window.addEventListener("popstate", onPop);
-    window.addEventListener("hashchange", onHash);
-    window.addEventListener("pageshow", onPageShow);
-    document.addEventListener("visibilitychange", onVis);
-    S.listenersAttached = true;
-  }
-
-  return () => {
-    window.removeEventListener("popstate", onPop);
-    window.removeEventListener("hashchange", onHash);
-    window.removeEventListener("pageshow", onPageShow);
-    document.removeEventListener("visibilitychange", onVis);
-    S.listenersAttached = false;
-  };
-// tergantung posisi (agar mundur level bekerja)
-}, [selected, setSelected, sub]);
 
   // === Dwell-time: lama lihat detail layanan (kirim saat ganti/keluar)
   useEffect(() => {
@@ -1268,14 +1193,6 @@ useEffect(() => {
   }, [sub, selected, facilityId, facilityName]);
   const servicesGridRef = useRef(null);
 
-  useEffect(() => setSub(null), [selected]);
-  useEffect(() => {
-    if (jump && selected && selected.id === jump.poliId) {
-      setSub(selected.layanan?.[jump.idx] ?? null);
-      setJump(null);
-    }
-  }, [jump, selected, setJump]);
-
   const scenarios = useMemo(() => {
     const A = sub?.alur;
     if (!A) return {};
@@ -1284,16 +1201,16 @@ useEffect(() => {
   }, [sub]);
 
   const scenarioKeys = useMemo(() => Object.keys(scenarios), [scenarios]);
-  const [scenarioKey, setScenarioKey] = useState(null);
-  useEffect(() => {
-    setScenarioKey(scenarioKeys[0] ?? null);
-  }, [scenarioKeys]);
+  const [scenarioSelection, setScenarioSelection] = useState(null);
+  const scenarioKey = scenarioSelection?.service === sub
+    ? scenarioSelection.key
+    : scenarioKeys[0];
 
   const flowSteps = useMemo(() => {
     return (scenarios[scenarioKey] || []).map((id) => FLOW_STEPS[id]).filter(Boolean);
   }, [scenarios, scenarioKey]);
 
-  const showSearchResults = searchQuery?.trim()?.length > 0 && subMatches?.length > 0;
+  const showSearchResults = !selected && searchQuery?.trim()?.length > 0 && subMatches?.length > 0;
 
   // Scroll request dari Sidebar (klik notice jadwal beragam)
   useEffect(() => {
@@ -1302,7 +1219,8 @@ useEffect(() => {
     try {
       servicesGridRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
     } catch { /* noop */ }
-  }, [scrollReq, selected, sub]);
+    setScrollReq(null);
+  }, [scrollReq, selected, sub, setScrollReq]);
 
   if (!selected || showSearchResults) {
     return (
@@ -1336,8 +1254,6 @@ useEffect(() => {
                       onPick={() => onPickSub(poli.id, index)}
                       parentJadwal={poli.jadwal}
                       poliId={poli.id}
-                      facilityId={facilityId}
-                      facilityName={facilityName}
                     />
                   ))}
                 </div>
@@ -1368,14 +1284,27 @@ useEffect(() => {
     return (
       <div className="min-h-[calc(100svh-64px)] p-3 sm:p-4 md:p-6 space-y-4">
         {/* Sticky back untuk halaman daftar layanan poli */}
-        <StickyBack onClick={() => { stopFlowAudio(); setSelected(null); trackEvent("Navigation","back_from_poli"); }} />
+        <StickyBack onClick={onBack} />
 
         <div className="flex items-center gap-3">
           <div className="text-2xl">{selected.ikon}</div>
           <h2 className="text-lg sm:text-xl md:text-2xl font-semibold text-slate-900 dark:text-white">{selected.nama}</h2>
         </div>
 
-        <div className="mb-1 text-slate-700 dark:text-white/70">Jenis Layanan — {selected.nama}</div>
+        <VisitSummary
+          poli={selected}
+          facilityId={facilityId}
+          facilityName={facilityName}
+          status={getOpenStatusForPoli(selected, now)}
+          today={getPoliTodayText(selected, now)}
+          registration={registrationPoli && registrationPoli !== selected ? (
+            <Link className="underline underline-offset-2" to={servicePath(facilityId, registrationPoli.id, 0)}>
+              Lihat panduan pendaftaran online
+            </Link>
+          ) : list.length > 0 ? "Pilih jenis layanan untuk melihat langkah awalnya." : null}
+        />
+
+        {list.length > 0 && <h3 className="font-semibold">Jenis layanan</h3>}
 
 {(() => {
   const items = Array.isArray(list) ? list : [];
@@ -1397,11 +1326,9 @@ useEffect(() => {
             <SubServiceCard
               key={i}
               item={it}
-              onPick={setSub}
+              onPick={() => onPickSub(selected.id, list.indexOf(it))}
               parentJadwal={selected.jadwal}
               poliId={selected.id}
-              facilityId={facilityId}
-              facilityName={facilityName}
             />
           ))
         ) : (
@@ -1499,11 +1426,9 @@ useEffect(() => {
             <SubServiceCard
               key={`anak-${i}`}
               item={it}
-              onPick={setSub}
+              onPick={() => onPickSub(selected.id, list.indexOf(it))}
               parentJadwal={selected.jadwal}
               poliId={selected.id}
-              facilityId={facilityId}
-              facilityName={facilityName}
             />
           ))}
         </Panel>
@@ -1515,11 +1440,9 @@ useEffect(() => {
             <SubServiceCard
               key={`dewasa-${i}`}
               item={it}
-              onPick={setSub}
+              onPick={() => onPickSub(selected.id, list.indexOf(it))}
               parentJadwal={selected.jadwal}
               poliId={selected.id}
-              facilityId={facilityId}
-              facilityName={facilityName}
             />
           ))}
         </Panel>
@@ -1531,11 +1454,9 @@ useEffect(() => {
             <SubServiceCard
               key={`lain-${i}`}
               item={it}
-              onPick={setSub}
+              onPick={() => onPickSub(selected.id, list.indexOf(it))}
               parentJadwal={selected.jadwal}
               poliId={selected.id}
-              facilityId={facilityId}
-              facilityName={facilityName}
             />
           ))}
         </Panel>
@@ -1547,22 +1468,15 @@ useEffect(() => {
     );
   }
 
-  const detailStatus = getOpenStatus(
-    { jadwal: sub.jadwal || selected.jadwal },
-    new Date(),
-    { poliId: selected.id }
-  );
-  const detailScheduleToday = todayText(sub.jadwal || selected.jadwal || {}, {
-    poliId: selected.id,
-  });
-  const detailStatusText = describeServiceStatus(detailStatus, detailScheduleToday);
-  const detailBpjsText = sub.bpjs ? "BPJS tercakup" : "BPJS tidak tercakup";
-  const detailLocation = selected.lokasi || selected.klaster || "-";
+  const schedule = sub.jadwal ?? selected.jadwal;
+  const detailStatus = getOpenStatus({ jadwal: schedule }, now, { poliId: selected.id });
+  const detailScheduleToday = todayText(schedule, { poliId: selected.id, ref: now });
+  const registrationStep = getRegistrationStep(flowSteps);
 
   return (
     <div className="min-h-[calc(100svh-64px)] p-3 sm:p-4 md:p-6 space-y-4">
       {/* Sticky back untuk halaman detail layanan */}
-      <StickyBack onClick={() => { stopFlowAudio(); setSub(null); trackEvent("Navigation","back_from_service"); }} />
+      <StickyBack onClick={onBack} />
 
       <div className="flex items-center gap-3">
         <div className="text-2xl">{selected.ikon}</div>
@@ -1571,52 +1485,25 @@ useEffect(() => {
         </h2>
       </div>
 
-      <div className="text-slate-700 dark:text-white/70">
-        Alur layanan untuk: <span className="font-medium">{sub.nama}</span>
-      </div>
-
-      <section className="rounded-lg border border-slate-200 bg-white p-4 shadow-sm shadow-slate-200/50 dark:border-white/10 dark:bg-white/5 dark:shadow-none">
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <StatusPill
-                open={detailStatus.open}
-                rest={detailStatus.rest}
-                soon={detailStatus.soon}
-              />
-              {sub?.puasa && <PuasaPill />}
-            </div>
-            <div className="mt-2 text-base font-semibold text-slate-950 dark:text-white">
-              {detailStatusText}
-            </div>
-            {sub.ket && (
-              <p className="mt-1 text-sm leading-relaxed text-slate-600 dark:text-white/60">
-                {sub.ket}
-              </p>
-            )}
-          </div>
-          <div className="grid w-full grid-cols-1 gap-2 text-sm min-[380px]:grid-cols-2 sm:w-auto sm:min-w-[20rem]">
-            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-white/10 dark:bg-white/5">
-              <div className="text-[11px] uppercase text-slate-500 dark:text-white/45">Tarif</div>
-              <div className="mt-1 font-semibold text-slate-950 dark:text-white">{formatTarifID(sub.tarif)}</div>
-            </div>
-            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-white/10 dark:bg-white/5">
-              <div className="text-[11px] uppercase text-slate-500 dark:text-white/45">BPJS</div>
-              <div className={`mt-1 font-semibold ${sub.bpjs ? "text-emerald-700 dark:text-emerald-300" : "text-rose-700 dark:text-rose-300"}`}>
-                {detailBpjsText}
-              </div>
-            </div>
-            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-white/10 dark:bg-white/5">
-              <div className="text-[11px] uppercase text-slate-500 dark:text-white/45">Lokasi</div>
-              <div className="mt-1 font-semibold text-slate-950 dark:text-white">{detailLocation}</div>
-            </div>
-            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-white/10 dark:bg-white/5">
-              <div className="text-[11px] uppercase text-slate-500 dark:text-white/45">Hari ini</div>
-              <div className="mt-1 font-semibold text-slate-950 dark:text-white">{detailScheduleToday}</div>
-            </div>
-          </div>
+      <VisitSummary
+        poli={selected}
+        facilityId={facilityId}
+        facilityName={facilityName}
+        status={detailStatus}
+        today={detailScheduleToday}
+        registration={registrationStep && linkify(registrationStep.description)}
+      >
+        <div>
+          <dt className="text-slate-500 dark:text-white/60">Tarif</dt>
+          <dd className="font-medium">{formatTarifID(sub.tarif)}</dd>
         </div>
-      </section>
+        <div>
+          <dt className="text-slate-500 dark:text-white/60">BPJS</dt>
+          <dd className="font-medium">{sub.bpjs ? "Tercakup" : "Tidak tercakup"}</dd>
+        </div>
+      </VisitSummary>
+      {sub.puasa && <PuasaPill />}
+      {sub.ket && <p className="text-sm text-slate-600 dark:text-white/70">{sub.ket}</p>}
 
       {Object.keys(scenarios).length > 1 && (
         <div className="flex flex-wrap gap-2 -mt-1">
@@ -1625,7 +1512,7 @@ useEffect(() => {
               key={key}
               onClick={() => {
                 stopFlowAudio();
-                setScenarioKey(key);
+                setScenarioSelection({ service: sub, key });
                 trackEvent("Flow","select_scenario", key);
               }}
               className={`px-3 py-1.5 rounded-lg border text-sm transition ${
@@ -1795,28 +1682,76 @@ useEffect(() => {
   </InfoCard>
 </div>
 
-    {/* Toast "tekan lagi untuk keluar" */}
-      {showBackHint && (
-        <div className="fixed inset-x-0 bottom-4 z-50 mx-auto w-max max-w-[90%] px-3 py-2 rounded-full
-                        bg-black/80 text-white text-xs sm:text-sm shadow-lg">
-          Tekan sekali lagi untuk keluar
-        </div>
-      )}
     </div>
   );
 }
 
 /* ===================== App Root ===================== */
 export default function App() {
+  const route = useLocation();
+  const navigate = useNavigate();
+  const params = new URLSearchParams(route.search);
+  const facility = FACILITIES.find(({ id }) => id === params.get("fasilitas"))?.id ?? DEFAULT_FACILITY;
+  const SERVICES_CURRENT = SERVICES_BY_FACILITY[facility] ?? EMPTY_SERVICES;
+  const selected = SERVICES_CURRENT.find(({ id }) => id === params.get("poli"));
+  const serviceIndex = params.get("layanan");
+  const sub = /^\d+$/.test(serviceIndex ?? "") ? selected?.layanan?.[Number(serviceIndex)] : null;
+  const registrationPoli = SERVICES_CURRENT.find(({ id }) => id === "pendaftaran_online");
+  const [now, setNow] = useState(() => new Date());
   const [query, setQuery] = useState("");
-  const [selected, setSelected] = useState(null);
-  const [facility, setFacility] = useState("pkm-jagakarsa");
+  useEffect(() => {
+    let timer;
+    function updateClock() {
+      clearTimeout(timer);
+      const time = new Date();
+      setNow(time);
+      timer = setTimeout(updateClock, 60_000 - (time.getTime() % 60_000));
+    }
+    updateClock();
+    document.addEventListener("visibilitychange", updateClock);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", updateClock);
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    scrollToTopSmooth();
+    return stopFlowAudio;
+  }, [facility, selected, sub]);
+
+  function openPath(path, replace = false) {
+    if (path === route.pathname + route.search) return;
+    navigate(path, { replace, state: { previousPath: route.pathname + route.search } });
+  }
+
+  function onBack() {
+    const destination = servicePath(facility, sub ? selected.id : null);
+    trackEvent("Navigation", sub ? "back_from_service" : "back_from_poli");
+    if (route.state?.previousPath === destination) navigate(-1);
+    else openPath(destination, true);
+  }
+
+  function changeSearch(value) {
+    setQuery(value);
+    if (value.trim() && selected) openPath(servicePath(facility), true);
+  }
+
+  function changeFacility(value) {
+    setQuery("");
+    openPath(servicePath(value));
+  }
   const [navOpen, setNavOpen] = useState(false);
   const [statusFilter, setStatusFilter] = useState("all");
   const [scrollReq, setScrollReq] = useState(null); // { poliId, ts }
-  const [jump, setJump] = useState(null);
   const lastQueryRef = useRef(null);
   const searchStartRef = useRef(0);
+  useEffect(() => {
+    if (selected) {
+      setQuery("");
+      setNavOpen(false);
+    }
+  }, [selected, sub]);
   const onSearchSubmit = (q) => {
   trackEvent("Search", "submit", q);                 // legacy (laporan lama tetap jalan)
   lastQueryRef.current = q;                          // simpan query terakhir
@@ -1852,14 +1787,11 @@ const onPickPoli = (s) => {
     searchStartRef.current = 0;
   }
 
-  setSelected(s);
-  scrollToTopSmooth();
+  setQuery("");
+  setNavOpen(false);
+  openPath(servicePath(facility, s.id));
 };
 
-  const SERVICES_CURRENT = useMemo(
-    () => SERVICES_BY_FACILITY[facility] || [],
-    [facility]
-  );
   const facilityName = FACILITIES.find((f) => f.id === facility)?.name || "-";
   const swipeRef = useRef({ x0: 0, x: 0, t0: 0 });
   function onDrawerTouchStart(e) {
@@ -1917,13 +1849,6 @@ useEffect(() => {
   }
 }, []);
 
-  useEffect(() => {
-    if (query.trim().length > 0) {
-      setSelected(null);
-      stopFlowAudio();
-    }
-  }, [query]);
-
   const filteredByQuery = useMemo(() => {
    const q = query.trim().toLowerCase();
    const list = SERVICES_CURRENT.filter(
@@ -1940,22 +1865,22 @@ useEffect(() => {
 
   const filtered = useMemo(() => {
     if (statusFilter === "all") return filteredByQuery;
-    return filteredByQuery.filter((service) => getPoliStatusKey(service) === statusFilter);
-  }, [filteredByQuery, statusFilter]);
+    return filteredByQuery.filter((service) => getPoliStatusKey(service, now) === statusFilter);
+  }, [filteredByQuery, statusFilter, now]);
 
   const subResults = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return [];
     const rows = [];
     filteredByQuery.forEach((p) => {
-      if (statusFilter !== "all" && getPoliStatusKey(p) !== statusFilter) return;
+      if (statusFilter !== "all" && getPoliStatusKey(p, now) !== statusFilter) return;
       (p.layanan || []).forEach((item, idx) => {
         const hay = `${(item.nama || "").toLowerCase()} ${(item.ket || "").toLowerCase()}`;
         if (hay.includes(q)) rows.push({ poli: p, item, index: idx });
       });
     });
     return rows;
-  }, [query, filteredByQuery, statusFilter]);
+  }, [query, filteredByQuery, statusFilter, now]);
 
   const matchPoliIds = useMemo(
     () => Array.from(new Set(subResults.map((r) => r.poli.id))),
@@ -1965,10 +1890,10 @@ useEffect(() => {
     () =>
       filtered.length === 0 && query && subResults.length > 0
         ? SERVICES_CURRENT.filter((service) =>
-            statusFilter === "all" ? true : getPoliStatusKey(service) === statusFilter
+            statusFilter === "all" ? true : getPoliStatusKey(service, now) === statusFilter
           )
         : filtered,
-    [filtered, query, subResults, SERVICES_CURRENT, statusFilter]
+    [filtered, query, subResults, SERVICES_CURRENT, statusFilter, now]
   );
 
   function handlePickSub(poliId, idx) {
@@ -1977,8 +1902,7 @@ useEffect(() => {
   const svc = p.layanan?.[idx];
 
   setQuery("");
-  setSelected(p);
-  setJump({ poliId, idx });
+  openPath(servicePath(facility, poliId, idx));
   setNavOpen(false);
 
   trackEvent("Navigation", "select_service", `${poliId}#${idx}`);
@@ -2010,14 +1934,7 @@ useEffect(() => {
     searchStartRef.current = 0;
   }
 
-  scrollToTopSmooth();
 }
-
-  useEffect(() => {
-    stopFlowAudio();
-    setSelected(null);
-    setQuery("");
-  }, [facility]);
 
   useEffect(() => {
     const onKey = (e) => {
@@ -2028,7 +1945,7 @@ useEffect(() => {
   }, []);
 
   return (
-    <>
+    <ScheduleClock.Provider value={now}>
     <div className="
           min-h-screen
           text-slate-900 dark:text-white
@@ -2075,7 +1992,7 @@ useEffect(() => {
   value={facility}
   onChange={(e) => {
     const v = e.target.value;
-    setFacility(v);
+    changeFacility(v);
     trackEvent('Facility','change', v);
 
     const fac = FACILITIES.find((f) => f.id === v);
@@ -2119,7 +2036,7 @@ useEffect(() => {
   value={facility}
   onChange={(e) => {
     const v = e.target.value;
-    setFacility(v);
+    changeFacility(v);
     trackEvent('Facility','change', v);
 
     const fac = FACILITIES.find((f) => f.id === v);
@@ -2177,12 +2094,9 @@ useEffect(() => {
             <Sidebar
               facilityName={facilityName}
               query={query}
-              setQuery={setQuery}
+              setQuery={changeSearch}
               services={sidebarList}
-              onPick={(s) => {
-                setSelected(s);
-                setNavOpen(false);
-              }}
+              onPick={onPickPoli}
               onScrollToServices={(poliId) => {
                 setScrollReq({ poliId, ts: Date.now() }); // trigger scroll
                 setNavOpen(false);                         // tutup drawer (mobile)
@@ -2195,17 +2109,18 @@ useEffect(() => {
 
           <RightPanel
             selected={selected}
-            setSelected={setSelected}
+            sub={sub}
+            onBack={onBack}
+            registrationPoli={registrationPoli}
             filtered={filtered}
             overviewServices={filteredByQuery}
             subMatches={subResults}
             onPickSub={handlePickSub}
-            jump={jump}
-            setJump={setJump}
             searchQuery={query}
             statusFilter={statusFilter}
             setStatusFilter={setStatusFilter}
             scrollReq={scrollReq}
+            setScrollReq={setScrollReq}
             onPickPoli={onPickPoli}
             facilityId={facility}          
             facilityName={facilityName}
@@ -2257,6 +2172,6 @@ useEffect(() => {
   </div>
 </footer>
       </div>
-      </>
+      </ScheduleClock.Provider>
   );
 }
